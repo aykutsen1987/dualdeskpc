@@ -56,6 +56,8 @@ import asyncio
 import json
 import logging
 import os
+import secrets
+import time
 from http import HTTPStatus
 
 import websockets
@@ -69,6 +71,9 @@ HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", 8765))  # Render bu değeri otomatik atar
 
 MAX_ROOM_MEMBERS = 8
+MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+MAX_FAILED_ATTEMPTS = 10   # bir ID/salon için hatalı şifre sınırı
+LOCK_SECONDS = 300
 ID_BYTES = 9  # generate_id() her zaman 9 haneli döner - binary framing bu sabite dayanır.
 
 # client_id -> {"password": str, "ws": WebSocketServerProtocol, "ip": str}
@@ -86,6 +91,26 @@ SESSION_MEMBERS: dict[str, set] = {}
 
 # client_id -> içinde bulunduğu tek session_id (bir istemci aynı anda tek oturumda olabilir)
 CLIENT_SESSION: dict[str, str] = {}
+
+
+# hedef ID ya da salon ID -> (hatalı deneme sayısı, ilk hatanın zamanı)
+FAILED: dict[str, tuple] = {}
+
+
+def is_locked(key: str) -> bool:
+    count, since = FAILED.get(key, (0, 0.0))
+    if count and time.monotonic() - since > LOCK_SECONDS:
+        FAILED.pop(key, None)
+        return False
+    return count >= MAX_FAILED_ATTEMPTS
+
+
+def record_failure(key: str) -> None:
+    count, since = FAILED.get(key, (0, time.monotonic()))
+    FAILED[key] = (count + 1, since)
+
+
+LOCKED_REASON = "Çok fazla hatalı deneme. Birkaç dakika sonra tekrar deneyin."
 
 
 async def process_request(connection, request):
@@ -178,7 +203,7 @@ async def route_message(client_id: str, msg: dict) -> None:
         await handle_connect_request(client_id, requester, msg)
 
     elif mtype == "connect_response":
-        await handle_connect_response(msg)
+        await handle_connect_response(client_id, msg)
 
     elif mtype == "create_room":
         await handle_create_room(client_id, requester, msg)
@@ -203,7 +228,12 @@ async def handle_connect_request(client_id: str, requester: dict, msg: dict) -> 
         }))
         return
 
+    if is_locked(target_id):
+        await requester["ws"].send(json.dumps({"type": "connect_error", "reason": LOCKED_REASON}))
+        return
+
     if target["password"] != target_password:
+        record_failure(target_id)
         await requester["ws"].send(json.dumps({
             "type": "connect_error", "reason": "Şifre hatalı."
         }))
@@ -215,7 +245,7 @@ async def handle_connect_request(client_id: str, requester: dict, msg: dict) -> 
         }))
         return
 
-    request_id = f"{client_id}-{target_id}-{mode}-{generate_password()}"
+    request_id = secrets.token_urlsafe(16)
     PENDING_REQUESTS[request_id] = {
         "from_id": client_id,
         "target_id": target_id,
@@ -232,13 +262,15 @@ async def handle_connect_request(client_id: str, requester: dict, msg: dict) -> 
     }))
 
 
-async def handle_connect_response(msg: dict) -> None:
+async def handle_connect_response(client_id: str, msg: dict) -> None:
     request_id = msg.get("request_id")
     accepted = bool(msg.get("accepted"))
 
-    req = PENDING_REQUESTS.pop(request_id, None)
-    if not req:
+    req = PENDING_REQUESTS.get(request_id)
+    # Yalnızca isteğin HEDEFİ onaylayabilir ya da reddedebilir.
+    if not req or req["target_id"] != client_id:
         return
+    PENDING_REQUESTS.pop(request_id, None)
 
     requester = CLIENTS.get(req["from_id"])
     target = CLIENTS.get(req["target_id"])
@@ -308,7 +340,11 @@ async def handle_join_room(client_id: str, requester: dict, msg: dict) -> None:
             "type": "connect_error", "reason": "Salon bulunamadı."
         }))
         return
+    if is_locked(room_id):
+        await requester["ws"].send(json.dumps({"type": "connect_error", "reason": LOCKED_REASON}))
+        return
     if room["password"] != room_password:
+        record_failure(room_id)
         await requester["ws"].send(json.dumps({
             "type": "connect_error", "reason": "Salon şifresi hatalı."
         }))
@@ -387,7 +423,7 @@ async def leave_session(client_id: str) -> None:
 async def main():
     logger.info(f"DualDesk PC Sinyalleşme + Röle Sunucusu {HOST}:{PORT} üzerinde başlatılıyor...")
     async with websockets.serve(
-        handler, HOST, PORT, max_size=None, process_request=process_request
+        handler, HOST, PORT, max_size=MAX_MESSAGE_BYTES, process_request=process_request
     ):
         await asyncio.Future()  # sonsuza kadar çalış
 

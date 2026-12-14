@@ -9,7 +9,7 @@ DualDesk PC için ortak yardımcı fonksiyonlar:
 """
 
 import json
-import random
+import secrets
 import socket
 import string
 import struct
@@ -17,12 +17,12 @@ import struct
 
 def generate_id() -> str:
     """9 haneli sayısal bir istemci ID'si üretir."""
-    return "".join(random.choices(string.digits, k=9))
+    return "".join(secrets.choice(string.digits) for _ in range(9))
 
 
 def generate_password() -> str:
     """4 haneli tek kullanımlık/dinamik bir şifre üretir."""
-    return "".join(random.choices(string.digits, k=4))
+    return "".join(secrets.choice(string.digits) for _ in range(4))
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
